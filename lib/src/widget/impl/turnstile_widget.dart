@@ -7,6 +7,7 @@ import 'package:cloudflare_turnstile/src/turnstile_exception.dart';
 import 'package:cloudflare_turnstile/src/widget/interface.dart' as i;
 import 'package:cloudflare_turnstile/src/widget/turnstile_options.dart';
 import 'package:cloudflare_turnstile/src/widget/turnstile_validator.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:zikzak_inappwebview/zikzak_inappwebview.dart';
 
@@ -83,8 +84,21 @@ const String _source = """
                   },
                   'expired-callback': function () {
                      <TURNSTILE_TOKEN_EXPIRED>
+                  },
+                  'before-interactive-callback': function () {
+                     console.warn('[Turnstile] before-interactive: challenge requires interaction.');
+                  },
+                  'after-interactive-callback': function () {
+                     console.warn('[Turnstile] after-interactive: interaction finished.');
+                  },
+                  'unsupported-callback': function () {
+                     console.error('[Turnstile] unsupported-callback: browser not supported.');
+                  },
+                  'timeout-callback': function () {
+                     console.error('[Turnstile] timeout-callback: interactive challenge timed out.');
                   }
                });
+               window.__tsId = widgetId;
 
                console.log(
                  '[Turnstile] render returned widget ID:',
@@ -110,6 +124,32 @@ const String _source = """
         { once: true }
       );
       startTurnstileWhenBridgeReady();
+
+      // DEBUG heartbeat: reports page/iframe health once per second.
+      (function () {
+        let raf = 0;
+        (function f() { raf++; requestAnimationFrame(f); })();
+        const t0 = Date.now();
+        const hb = setInterval(function () {
+          const elapsed = Date.now() - t0;
+          const ifr = document.querySelector('#cf-turnstile iframe');
+          const r = ifr && ifr.getBoundingClientRect();
+          let hasToken = 'n/a';
+          try {
+            if (window.__tsId && window.turnstile) {
+              hasToken = !!window.turnstile.getResponse(window.__tsId);
+            }
+          } catch (e) { hasToken = 'err:' + e; }
+          console.log('[Turnstile][hb] t=' + elapsed +
+            ' vis=' + document.visibilityState +
+            ' focus=' + document.hasFocus() +
+            ' raf=' + raf +
+            ' vp=' + innerWidth + 'x' + innerHeight +
+            ' iframe=' + (r ? Math.round(r.width) + 'x' + Math.round(r.height) : 'none') +
+            ' token=' + hasToken);
+          if (hasToken === true || elapsed > 90000) clearInterval(hb);
+        }, 1000);
+      })();
 
    </script>
    <style>
@@ -752,6 +792,10 @@ class _TurnstileInvisible extends CloudflareTurnstile {
     }
 
     PlatformInAppWebViewController.debugLoggingSettings.enabled = false;
+    if (kDebugMode) {
+      // DEBUG: makes the headless WebView inspectable via chrome://inspect.
+      unawaited(InAppWebViewController.setWebContentsDebuggingEnabled(true));
+    }
     final data = buildHTML(
       siteKey: siteKey,
       action: action,
@@ -783,33 +827,27 @@ class _TurnstileInvisible extends CloudflareTurnstile {
         controller?.isWidgetReady = true;
       },
       onConsoleMessage: (_, message) {
-        dev.log(
-          'JS ${message.messageLevel}: ${message.message}',
-          name: 'cloudflare_turnstile',
+        debugPrint(
+          '[cloudflare_turnstile] JS ${message.messageLevel}: ${message.message}',
         );
       },
       onLoadResource: (_, resource) {
-        dev.log(
-          'Loaded headless WebView resource: ${resource.url}',
-          name: 'cloudflare_turnstile',
+        debugPrint(
+          '[cloudflare_turnstile] Loaded resource: ${resource.url}',
         );
       },
       onReceivedHttpError: (_, request, response) {
-        dev.log(
-          'Headless WebView HTTP error: url=${request.url}, '
+        debugPrint(
+          '[cloudflare_turnstile] HTTP error: url=${request.url}, '
           'mainFrame=${request.isForMainFrame}, '
           'status=${response.statusCode}, reason=${response.reasonPhrase}',
-          name: 'cloudflare_turnstile',
-          level: 900,
         );
       },
       onReceivedError: (_, request, error) {
-        dev.log(
-          'Headless WebView load error: url=${request.url}, '
+        debugPrint(
+          '[cloudflare_turnstile] Load error: url=${request.url}, '
           'mainFrame=${request.isForMainFrame}, '
           'type=${error.type}, description=${error.description}',
-          name: 'cloudflare_turnstile',
-          level: 900,
         );
         if (request.isForMainFrame == false) {
           return;
@@ -858,7 +896,9 @@ class _TurnstileInvisible extends CloudflareTurnstile {
     final pending = _completer;
     if (pending == null || pending.isCompleted) return;
 
-    _tokenTimer = Timer(const Duration(seconds: 12), () {
+    // DEBUG: raised from 12s to tell a slow challenge apart from a stuck one.
+    _tokenTimer = Timer(const Duration(seconds: 60), () {
+      debugPrint('[cloudflare_turnstile] token timer fired after 60s.');
       _failToken(
         TimeoutException('Turnstile rendered but did not return a token.'),
       );
@@ -945,6 +985,9 @@ class _TurnstileInvisible extends CloudflareTurnstile {
         handlerName: 'TurnstileToken',
         callback: (List<dynamic> args) {
           final token = args[0] as String;
+          debugPrint(
+            '[cloudflare_turnstile] token received (${token.length} chars).',
+          );
           controller?.token = token;
           _completeToken(token);
           onTokenReceived?.call(token);
@@ -954,10 +997,8 @@ class _TurnstileInvisible extends CloudflareTurnstile {
         handlerName: 'TurnstileError',
         callback: (List<dynamic> args) {
           final errorCode = int.tryParse(args[0] as String);
-          dev.log(
-            'Turnstile JavaScript error code: $errorCode',
-            name: 'cloudflare_turnstile',
-            level: 900,
+          debugPrint(
+            '[cloudflare_turnstile] Turnstile error code: ${args[0]}',
           );
           final error = TurnstileException.fromCode(errorCode ?? -1);
           _failToken(error);
